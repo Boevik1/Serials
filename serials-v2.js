@@ -1,0 +1,878 @@
+/*
+ * Серии + Торрент: плагин для Lampa (Android / Android TV)
+ * Список серий с превью 16:9, одна раздача на сезон, фильтр по качеству и сидам.
+ */
+(function () {
+  'use strict';
+
+  if (window.es_plugin_loaded) return;
+  window.es_plugin_loaded = true;
+
+  var QUALITY_KEY = 'es_quality';
+  var BIND_KEY = 'es_bindings';
+  var VOICE_KEY = 'es_voice';
+  var CUSTOM_KEY = 'es_voice_custom';
+  var VOICES = [
+    ['Дубляж', /дубл[яи]|дублирован|(^|[\s\[(|,+\/])dub($|[\s\])|,+\/])/i],
+    ['LostFilm', /lost\s?film/i],
+    ['HDRezka', /hd\s?rezka|rezka/i],
+    ['Кубик в кубе', /кубик\s*в\s*кубе|кубик³|kubik/i],
+    ['Kerob', /kerob/i],
+    ['TVShows', /tv\s?shows/i],
+    ['NewStudio', /new\s?studio/i],
+    ['RHS', /(^|[^a-z])(rhs|red\s?head\s?sound)($|[^a-z])/i]
+  ];
+  var VIDEO = /\.(mkv|mp4|avi|ts|m2ts|mov|m4v|wmv|webm|mpg|mpeg)$/i;
+  var TABS = [
+    { id: 'all', title: 'Все' },
+    { id: 'min', title: 'От 1080p (Full HD+)' },
+    { id: 'fhd', title: '1080p' },
+    { id: 'uhd', title: '4K' }
+  ];
+  var job = null; // текущая отменяемая операция
+
+  /* ---------- общие функции ---------- */
+
+  function noty(text) { Lampa.Noty.show(text); }
+
+  function esc(text) {
+    return String(text == null ? '' : text).replace(/&/g, '&amp;').replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  function showName(m) { return m.name || m.title || m.original_name || ''; }
+  function originalName(m) { return m.original_name || m.original_title || showName(m); }
+  function preferred() { return Lampa.Storage.get(QUALITY_KEY, 'min') || 'min'; }
+
+  function image(size, path) { return path ? Lampa.TMDB.image('t/p/' + size + path) : ''; }
+
+  /* ---------- качество и сортировка ---------- */
+
+  function resolution(item) {
+    var t = String(item.Title || item.title || '');
+    if (/2160\s*[pр]/i.test(t)) return 2160;
+    if (/1080\s*[piр]|full\s?hd|\bfhd\b/i.test(t)) return 1080;
+    if (/720\s*[pр]/i.test(t)) return 720;
+    if (/\b4k\b|\buhd\b/i.test(t)) return 2160;
+    if (/480\s*[pр]|dvdrip|sdtv|satrip/i.test(t)) return 480;
+    var q = item.info && parseInt(item.info.quality, 10);
+    return q || 0;
+  }
+
+  function seeders(item) { return parseInt(item.Seeders || item.seeders || 0, 10) || 0; }
+
+  function matches(item, mode) {
+    var r = resolution(item);
+    if (mode === 'min') return r >= 1080;
+    if (mode === 'fhd') return r === 1080;
+    if (mode === 'uhd') return r >= 2160;
+    return true;
+  }
+
+  // Сначала подходящие по настройке (по сидам), затем остальные: по качеству и сидам
+  function sortResults(list) {
+    var mode = preferred();
+    return list.slice().sort(function (a, b) {
+      var ma = matches(a, mode), mb = matches(b, mode);
+      if (ma !== mb) return ma ? -1 : 1;
+      if (!ma || mode === 'all') {
+        var diff = resolution(b) - resolution(a);
+        if (diff) return diff;
+      }
+      return seeders(b) - seeders(a);
+    });
+  }
+
+  /* ---------- озвучки ---------- */
+
+  function voiceText(item) {
+    var extra = [].concat((item.info && item.info.voices) || [], item.voices || [], item.Voices || []);
+    return String(item.Title || '') + ' | ' + extra.join(' | ');
+  }
+
+  function hasVoice(item, name) {
+    var text = voiceText(item);
+    for (var i = 0; i < VOICES.length; i++) {
+      if (VOICES[i][0].toLowerCase() === name.toLowerCase()) return VOICES[i][1].test(text);
+    }
+    return text.toLowerCase().indexOf(name.toLowerCase()) >= 0;
+  }
+
+  function preferredVoice() {
+    return String(Lampa.Storage.get(CUSTOM_KEY, '') || '').trim() ||
+      (function (v) { return v === 'any' ? '' : v; })(Lampa.Storage.get(VOICE_KEY, 'any') || 'any');
+  }
+
+  function bySeeders(a, b) { return seeders(b) - seeders(a); }
+
+  /* ---------- распознавание сезонов и серий ---------- */
+
+  function range(a, b, n) {
+    a = parseInt(a, 10);
+    b = b ? parseInt(b, 10) : a;
+    return n >= a && n <= b;
+  }
+
+  // false, только если в названии явно указаны другие сезоны
+  function titleHasSeason(title, season) {
+    var patterns = [
+      /\bS(\d{1,2})(?:\s*-\s*S?(\d{1,2}))?(?!\d)/gi,
+      /(?:сезон[ыа]?|seasons?)\s*:?\s*(\d{1,2})(?:\s*-\s*(\d{1,2}))?(?!\d)/gi,
+      /(\d{1,2})(?:\s*-\s*(\d{1,2}))?\s*(?:сезон|season)/gi
+    ];
+    var found = false;
+    for (var i = 0; i < patterns.length; i++) {
+      var m;
+      while ((m = patterns[i].exec(title))) {
+        found = true;
+        if (range(m[1], m[2], season)) return true;
+      }
+    }
+    return !found;
+  }
+
+  function parseFile(path, fallbackSeason) {
+    var parts = String(path).split(/[\/\\]/);
+    var name = parts.pop().replace(VIDEO, '');
+    var folder = parts.join(' ');
+    var m;
+
+    m = name.match(/s(\d{1,2})[\s._-]*e[p]?(\d{1,3})(?!\d)/i) ||
+        name.match(/(?:^|[^\d])(\d{1,2})[xх](\d{2,3})(?!\d)/i);
+    if (m) return { season: +m[1], episode: +m[2] };
+
+    var season = null;
+    var s = folder.match(/(?:season|сезон)[\s._-]*(\d{1,2})/i) ||
+            folder.match(/(\d{1,2})[\s._-]*(?:season|сезон)/i) ||
+            folder.match(/(?:^|[\s._\[(-])s(\d{1,2})(?!\d)/i) ||
+            name.match(/(\d{1,2})[\s._-]*(?:season|сезон)/i);
+    if (s) season = +s[1];
+
+    var clean = name.replace(/\b(2160|1080|720|576|480)[pi]?\b/gi, ' ')
+      .replace(/\b[xh]\.?26[45]\b|\b[257]\.[01]\b|\b(19|20)\d{2}\b|\b(8|10)[\s-]?bit\b/gi, ' ');
+
+    m = clean.match(/(\d{1,3})[\s._-]*(?:серия|эпизод)/i) ||
+        clean.match(/(?:серия|эпизод|episode)[\s._-]*(\d{1,3})/i) ||
+        clean.match(/(?:^|[\s._\[(-])(?:e|ep)[\s._]?(\d{1,3})(?!\d)/i) ||
+        clean.match(/^\s*(\d{1,3})(?=[\s._)\]-]|$)/) ||
+        clean.match(/[\s._]-[\s._]*(\d{1,3})(?=[\s._\[(]|$)/) ||
+        clean.match(/[\[(](\d{1,3})[\])]/);
+    if (!m) return null;
+    return { season: season === null ? fallbackSeason : season, episode: +m[1] };
+  }
+
+  // Карта "номер серии -> файл" для нужного сезона
+  function episodeMap(files, season, torrentTitle) {
+    var map = {};
+    // если имя раздачи называет другой сезон, файлы без номера сезона не берём
+    var fallback = titleHasSeason(torrentTitle || '', season) ? season : -1;
+    files.forEach(function (f) {
+      if (!VIDEO.test(f.path) || /sample|trailer|трейлер/i.test(f.path)) return;
+      var p = parseFile(f.path, fallback);
+      if (!p || p.season !== season) return;
+      if (!map[p.episode] || map[p.episode].length < f.length) map[p.episode] = f;
+    });
+    return map;
+  }
+
+  /* ---------- привязки ---------- */
+
+  function bindKey(movie, season) { return movie.id + '_' + season; }
+
+  function bindings() { return Lampa.Storage.get(BIND_KEY, '{}') || {}; }
+
+  function saveBinding(movie, season, bind) {
+    var all = bindings();
+    all[bindKey(movie, season)] = bind;
+    Lampa.Storage.set(BIND_KEY, all);
+  }
+
+  /* ---------- отмена и загрузка ---------- */
+
+  function startJob() {
+    stopJob();
+    var current = { dead: false, timer: null };
+    job = current;
+    Lampa.Loading.start(function () {
+      stopJob();
+      Lampa.Controller.toggle('content');
+    });
+    return current;
+  }
+
+  function stopJob() {
+    if (!job) return;
+    job.dead = true;
+    clearTimeout(job.timer);
+    job = null;
+    Lampa.Loading.stop();
+  }
+
+  /* ---------- TorrServer ---------- */
+
+  function serverUrl() {
+    var url = '';
+    try { url = Lampa.Torserver.url(); } catch (e) {}
+    if (!url) {
+      var two = Lampa.Storage.field('torrserver_use_link') === 'two';
+      url = Lampa.Storage.field(two ? 'torrserver_url_two' : 'torrserver_url') ||
+        Lampa.Storage.field(two ? 'torrserver_url' : 'torrserver_url_two') || '';
+    }
+    url = String(url).replace(/\/+$/, '');
+    return url && !/^https?:\/\//i.test(url) ? 'http://' + url : url;
+  }
+
+  function requestParams(type, timeout) {
+    var params = { dataType: type, timeout: timeout };
+    if (Lampa.Storage.field('torrserver_auth')) {
+      var pair = (Lampa.Storage.get('torrserver_login', '') || '') + ':' +
+        (Lampa.Storage.get('torrserver_password', '') || '');
+      params.headers = { Authorization: 'Basic ' + btoa(unescape(encodeURIComponent(pair))) };
+    }
+    return params;
+  }
+
+  function api(body, done, fail) {
+    var net = new Lampa.Reguest();
+    net.timeout(15000);
+    net.silent(serverUrl() + '/torrents', done, fail, JSON.stringify(body), requestParams('json', 15000));
+  }
+
+  function abort(text) {
+    stopJob();
+    noty(text);
+    Lampa.Controller.toggle('content');
+  }
+
+  // Только после неудачного добавления: виноват сервер или сама раздача?
+  function diagnose(task, error, badTorrent) {
+    if (error && error.status === 401) return abort('TorrServe отклонил логин или пароль.');
+    var net = new Lampa.Reguest();
+    net.timeout(8000);
+    net.silent(serverUrl() + '/echo', function () {
+      if (!task.dead) badTorrent();
+    }, function (e) {
+      if (task.dead) return;
+      abort(e && e.status === 401 ? 'TorrServe отклонил логин или пароль.' :
+        'Нет ответа от TorrServe по адресу ' + serverUrl());
+    }, false, requestParams('text', 8000));
+  }
+
+  // Добавляет раздачу (повторное добавление безопасно) и ждёт список файлов
+  function loadFiles(task, movie, bind, done, fail) {
+    if (!serverUrl()) return abort('Адрес TorrServe не указан: Настройки → TorrServer.');
+
+    function poll(hash, tries) {
+      if (task.dead) return;
+      api({ action: 'get', hash: hash }, function (json) {
+        if (task.dead) return;
+        var files = json && json.file_stats;
+        if (files && files.length) done(hash, files);
+        else retry(hash, tries);
+      }, function () { retry(hash, tries); });
+    }
+
+    function retry(hash, tries) {
+      if (task.dead) return;
+      if (tries >= 12) {
+        // убираем зависшую раздачу из кэша
+        var net = new Lampa.Reguest();
+        net.silent(serverUrl() + '/torrents', function () {}, function () {},
+          JSON.stringify({ action: 'drop', hash: hash }), requestParams('text', 5000));
+        return fail();
+      }
+      task.timer = setTimeout(function () { poll(hash, tries + 1); }, 2000);
+    }
+
+    api({
+      action: 'add',
+      link: bind.link,
+      title: '[LAMPA] ' + bind.title,
+      poster: image('w300', movie.poster_path),
+      data: JSON.stringify({ lampa: true, movie: movie }),
+      save_to_db: false
+    }, function (json) {
+      if (task.dead) return;
+      if (json && json.hash) poll(json.hash, 0);
+      else fail();
+    }, function (error) {
+      if (!task.dead) diagnose(task, error, fail);
+    });
+  }
+
+  /* ---------- поиск раздач ---------- */
+
+  function search(task, movie, season, done) {
+    var queries = [showName(movie), originalName(movie), showName(movie) + ' ' + season + ' сезон']
+      .filter(function (q, i, a) { return q && a.indexOf(q) === i; });
+    var seen = {}, results = [], errors = 0;
+
+    function next(i) {
+      if (task.dead) return;
+      var enough = results.some(function (r) { return matches(r, preferred()); });
+      if (i >= queries.length || (enough && i > 1)) {
+        return done(sortResults(results), errors === i);
+      }
+      Lampa.Parser.get({
+        search: queries[i],
+        search_one: showName(movie),
+        search_two: originalName(movie),
+        movie: movie,
+        page: 1
+      }, function (data) {
+        if (task.dead) return;
+        ((data && data.Results) || []).forEach(function (r) {
+          var link = r.MagnetUri || r.Link;
+          if (!link || seen[link] || !titleHasSeason(r.Title || '', season)) return;
+          seen[link] = true;
+          results.push(r);
+        });
+        next(i + 1);
+      }, function () {
+        errors++;
+        next(i + 1);
+      });
+    }
+
+    next(0);
+  }
+
+  function toBind(item) {
+    return { link: item.MagnetUri || item.Link, title: item.Title || 'torrent' };
+  }
+
+  /* ---------- воспроизведение ---------- */
+
+  function timeline(movie, season, episode) {
+    var key = [season, season > 10 ? ':' : '', episode, originalName(movie)].join('');
+    return Lampa.Timeline.view(Lampa.Utils.hash(key));
+  }
+
+  function launch(ctx, hash, map) {
+    var movie = ctx.movie, season = ctx.season, current = null;
+    var playlist = Object.keys(map).map(Number).sort(function (a, b) { return a - b; })
+      .map(function (n) {
+        var file = map[n];
+        var info = ctx.episodes.filter(function (e) { return e.episode_number === n; })[0];
+        var item = {
+          title: showName(movie) + ' • S' + season + 'E' + n + (info && info.name ? ' • ' + info.name : ''),
+          url: Lampa.Torserver.stream(file.path, hash, file.id),
+          timeline: timeline(movie, season, n),
+          season: season,
+          episode: n,
+          torrent_hash: hash
+        };
+        if (n === ctx.episode) current = item;
+        return item;
+      });
+
+    Lampa.Favorite.add('history', movie, 100);
+    Lampa.Player.callback(function () { Lampa.Controller.toggle('content'); });
+    current.playlist = playlist;
+    Lampa.Player.play(current);
+    Lampa.Player.playlist(playlist);
+  }
+
+  // Пробует раздачу; успех, если в ней есть нужная серия
+  function attempt(task, ctx, bind, onMiss, onError) {
+    loadFiles(task, ctx.movie, bind, function (hash, files) {
+      var map = episodeMap(files, ctx.season, bind.title);
+      if (!map[ctx.episode]) return onMiss();
+      bind.hash = hash;
+      saveBinding(ctx.movie, ctx.season, bind);
+      stopJob();
+      launch(ctx, hash, map);
+    }, onError);
+  }
+
+  function playEpisode(ctx) {
+    var task = startJob();
+    var all = bindings();
+    var own = all[bindKey(ctx.movie, ctx.season)];
+
+    if (!own) {
+      // сборник, привязанный к другому сезону, может содержать и этот
+      var key = Object.keys(all).filter(function (k) {
+        return k.indexOf(ctx.movie.id + '_') === 0 && titleHasSeason(all[k].title, ctx.season);
+      })[0];
+      if (key) own = { link: all[key].link, title: all[key].title };
+    }
+
+    if (!own) return autoPick(task, ctx);
+    var next = function () { autoPick(task, ctx, own.link); };
+    attempt(task, ctx, own, next, next);
+  }
+
+  function autoPick(task, ctx, skip) {
+    if (task.dead) return;
+    var mode = preferred(), voice = preferredVoice();
+
+    function manual(text) {
+      stopJob();
+      noty(text);
+      openReleases(ctx);
+    }
+
+    search(task, ctx.movie, ctx.season, function (results, broken) {
+      var good = results.filter(function (r) {
+        return matches(r, mode) && seeders(r) > 0 && (r.MagnetUri || r.Link) !== skip;
+      }).sort(bySeeders);
+
+      if (voice) {
+        var voiced = good.filter(function (r) { return hasVoice(r, voice); });
+        if (!voiced.length && good.length) noty('Озвучка «' + voice + '» не найдена, беру лучшую по сидам');
+        good = voiced.concat(good.filter(function (r) { return voiced.indexOf(r) < 0; }));
+      }
+      var list = good.slice(0, 8);
+
+      (function tryNext(i) {
+        if (task.dead) return;
+        if (i >= list.length) {
+          return manual(broken ? 'Парсер не ответил. Проверьте настройки парсера.' :
+            'Не нашлось рабочей раздачи с этой серией. Выберите вручную.');
+        }
+        var next = function () { tryNext(i + 1); };
+        attempt(task, ctx, toBind(list[i]), next, next);
+      })(0);
+    });
+  }
+
+  function openReleases(ctx) {
+    Lampa.Activity.push({
+      component: 'es_releases',
+      title: 'Раздачи • сезон ' + ctx.season,
+      movie: ctx.movie,
+      ctx: ctx,
+      page: 1
+    });
+  }
+
+  /* ---------- базовый экран с пультом и тачем ---------- */
+
+  function screen(self, object) {
+    var scroll = new Lampa.Scroll({ mask: true, over: true, step: 250 });
+    var html = $('<div class="es"></div>');
+    var body = $('<div class="es__body"></div>');
+    var last = null;
+
+    scroll.minus();
+    scroll.append(body);
+    html.append(scroll.render());
+
+    self.body = body;
+
+    self.focusable = function (el) {
+      el.on('hover:focus', function () {
+        last = el[0];
+        scroll.update(el, true);
+      });
+      return el;
+    };
+
+    self.refresh = function (target) {
+      if (target) last = target[0];
+      var active = Lampa.Activity.active();
+      if (active && active.activity === self.activity) self.start();
+    };
+
+    self.start = function () {
+      Lampa.Controller.add('content', {
+        toggle: function () {
+          Lampa.Controller.collectionSet(scroll.render());
+          Lampa.Controller.collectionFocus(last || false, scroll.render());
+        },
+        up: function () {
+          if (Navigator.canmove('up')) Navigator.move('up');
+          else Lampa.Controller.toggle('head');
+        },
+        down: function () { if (Navigator.canmove('down')) Navigator.move('down'); },
+        left: function () {
+          if (Navigator.canmove('left')) Navigator.move('left');
+          else Lampa.Controller.toggle('menu');
+        },
+        right: function () { if (Navigator.canmove('right')) Navigator.move('right'); },
+        back: function () { Lampa.Activity.backward(); }
+      });
+      Lampa.Controller.toggle('content');
+    };
+
+    self.pause = function () {};
+    self.stop = function () {};
+    self.render = function () { return html; };
+    self.destroy = function () {
+      self.dead = true;
+      stopJob();
+      scroll.destroy();
+      html.remove();
+    };
+  }
+
+  /* ---------- экран серий ---------- */
+
+  function EpisodesComponent(object) {
+    var self = this;
+    var movie = object.movie;
+    var season = object.season;
+    var episodes = [];
+    var created = false;
+    screen(this, object);
+
+    function context(ep) {
+      return { movie: movie, season: season, episode: ep.episode_number, episodes: episodes };
+    }
+
+    function preview(box, ep) {
+      var sources = [image('w500', ep.still_path), image('w500', movie.backdrop_path), image('w500', movie.poster_path)]
+        .filter(Boolean);
+      var img = $('<img alt="">');
+      var i = 0;
+      img.on('error', function () {
+        if (++i < sources.length) img.attr('src', sources[i]);
+        else img.remove();
+      });
+      if (sources.length) {
+        img.attr('src', sources[0]);
+        box.prepend(img);
+      }
+    }
+
+    function progress(card, ep) {
+      var percent = timeline(movie, season, ep.episode_number).percent || 0;
+      card.find('.es-card__progress').toggle(percent > 0).css('width', Math.min(percent, 100) + '%');
+      card.toggleClass('es-card--seen', percent >= 90);
+    }
+
+    function draw() {
+      var head = $('<div class="es-head"><div class="es-head__title">' + esc(showName(movie)) +
+        '</div><div class="es-head__sub">Сезон ' + season + '</div>' +
+        '<div class="es-btn selector">Отметить сезон просмотренным</div>' +
+        '<div class="es-head__hint">ОК — смотреть сразу • удерживайте ОК — выбрать раздачу/озвучку</div></div>');
+      var mark = self.focusable(head.find('.es-btn'));
+      var cards = [];
+
+      mark.on('hover:enter', function () {
+        var today = new Date().toISOString().slice(0, 10);
+        cards.forEach(function (c) {
+          if (c.ep.air_date && c.ep.air_date > today) return;
+          var t = timeline(movie, season, c.ep.episode_number);
+          t.percent = 100;
+          t.time = t.duration || 0;
+          Lampa.Timeline.update(t);
+          progress(c.card, c.ep);
+        });
+        Lampa.Favorite.add('history', movie, 100);
+        noty('Сезон отмечен просмотренным');
+      });
+      self.body.append(head);
+
+      episodes.forEach(function (ep) {
+        var date = ep.air_date ? ep.air_date.split('-').reverse().join('.') : 'Дата неизвестна';
+        var card = $('<div class="es-card selector"><div class="es-card__preview">' +
+          '<div class="es-card__progress"></div></div><div class="es-card__info">' +
+          '<div class="es-card__meta">Серия ' + ep.episode_number + ' • ' + date + '</div>' +
+          '<div class="es-card__name">' + esc(ep.name || 'Серия ' + ep.episode_number) + '</div>' +
+          '<div class="es-card__text">' + esc(ep.overview || 'Описания пока нет.') + '</div></div></div>');
+        preview(card.find('.es-card__preview'), ep);
+        progress(card, ep);
+        self.focusable(card);
+        card.on('hover:enter', function () { playEpisode(context(ep)); });
+        card.on('hover:long', function () {
+          stopJob();
+          openReleases(context(ep));
+        });
+        cards.push({ card: card, ep: ep });
+        self.body.append(card);
+      });
+
+      // после возврата из плеера обновляем прогресс
+      self.update = function () { cards.forEach(function (c) { progress(c.card, c.ep); }); };
+      self.first = cards.length ? cards[0].card : mark;
+    }
+
+    this.create = function () {
+      if (created) return;
+      created = true;
+      self.activity.loader(true);
+      var url = 'tv/' + movie.id + '/season/' + season + '?api_key=' + Lampa.TMDB.key() +
+        '&language=' + Lampa.Storage.get('language', 'ru');
+      new Lampa.Reguest().silent(Lampa.TMDB.api(url), function (data) {
+        if (self.dead) return;
+        episodes = (data && data.episodes) || [];
+        self.activity.loader(false);
+        if (!episodes.length) self.body.append('<div class="es-empty selector">В TMDB пока нет серий этого сезона</div>');
+        else draw();
+        self.activity.toggle();
+        self.refresh(self.first);
+      }, function () {
+        if (self.dead) return;
+        self.activity.loader(false);
+        self.body.append('<div class="es-empty selector">Не удалось загрузить серии. Вернитесь назад и попробуйте снова.</div>');
+        self.activity.toggle();
+        self.refresh();
+      });
+    };
+
+    var start = this.start;
+    this.start = function () {
+      if (self.update) self.update();
+      start();
+    };
+  }
+
+  /* ---------- экран выбора раздачи ---------- */
+
+  function ReleasesComponent(object) {
+    var self = this;
+    var ctx = object.ctx;
+    var results = [];
+    var created = false;
+    var initial = { min: 'min', fhd: 'fhd', uhd: 'uhd', all: 'all' }[preferred()] || 'min';
+    var tabs = $('<div class="es-tabs"></div>');
+    var voiceTabs = $('<div class="es-tabs"></div>');
+    var voiceButtons = {};
+    var quality = initial;
+    var voice = '';
+    var list = $('<div></div>');
+    var buttons = {};
+    screen(this, object);
+
+    function size(bytes) {
+      return bytes ? (bytes / 1073741824).toFixed(1) + ' ГБ' : '';
+    }
+
+    function choose(item) {
+      var task = startJob();
+      var bind = toBind(item);
+      function error(text) {
+        stopJob();
+        noty(text);
+        Lampa.Controller.toggle('content');
+      }
+      attempt(task, {
+        movie: ctx.movie, season: ctx.season, episode: ctx.episode, episodes: ctx.episodes
+      }, bind,
+      function () { error('В этой раздаче не найдена серия ' + ctx.episode); },
+      function () { error('Раздача не отвечает. Проверьте TorrServer или выберите другую.'); });
+    }
+
+    function mark(set, active) {
+      $.each(set, function (key, el) { el.toggleClass('es-btn--active', key === active); });
+    }
+
+    function filter() {
+      list.empty();
+      mark(buttons, quality);
+      mark(voiceButtons, voice);
+      var shown = results.filter(function (r) {
+        return matches(r, quality) && (!voice || hasVoice(r, voice));
+      }).sort(bySeeders).slice(0, 100);
+      shown.forEach(function (item) {
+        var r = resolution(item);
+        var row = $('<div class="es-row selector"><div class="es-row__title">' + esc(item.Title) +
+          '</div><div class="es-card__meta">' + (r ? r + 'p' : 'качество не указано') +
+          ' • сиды: ' + seeders(item) + ' • ' + size(item.Size) + ' ' + esc(item.Tracker || '') +
+          '</div></div>');
+        self.focusable(row).on('hover:enter', function () { choose(item); });
+        list.append(row);
+      });
+      if (!shown.length) list.append('<div class="es-empty">Таких раздач нет. Выберите другой фильтр.</div>');
+    }
+
+    this.create = function () {
+      if (created) return;
+      created = true;
+      function button(row, set, id, title, apply) {
+        var el = $('<div class="es-btn selector">' + esc(title) + '</div>');
+        set[id] = self.focusable(el);
+        el.on('hover:enter', function () {
+          apply();
+          filter();
+          self.refresh(el);
+        });
+        row.append(el);
+      }
+
+      TABS.forEach(function (tab) {
+        button(tabs, buttons, tab.id, tab.title, function () { quality = tab.id; });
+      });
+      self.body.append(tabs).append(voiceTabs).append(list);
+      self.activity.loader(true);
+
+      function voiceRow() {
+        var names = VOICES.map(function (v) { return v[0]; });
+        var own = preferredVoice();
+        if (own && !names.some(function (n) { return n.toLowerCase() === own.toLowerCase(); })) names.push(own);
+        button(voiceTabs, voiceButtons, '', 'Все озвучки', function () { voice = ''; });
+        names.forEach(function (name) {
+          if (!results.some(function (r) { return hasVoice(r, name); })) return;
+          button(voiceTabs, voiceButtons, name, name, function () { voice = name; });
+        });
+      }
+
+      // отдельная задача без общего индикатора загрузки
+      var task = { dead: false };
+      search(task, ctx.movie, ctx.season, function (found, broken) {
+        if (self.dead) return;
+        results = found;
+        if (broken) noty('Парсер не ответил. Проверьте настройки парсера.');
+        self.activity.loader(false);
+        voiceRow();
+        filter();
+        self.activity.toggle();
+        self.refresh(buttons[initial]);
+      });
+    };
+  }
+
+  /* ---------- настройки, кнопка, стили ---------- */
+
+  function addSettings() {
+    Lampa.SettingsApi.addComponent({
+      component: 'es_settings',
+      name: 'Серии + Торрент',
+      icon: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M4 5h16v2H4zm0 6h16v2H4zm0 6h10v2H4z"/></svg>'
+    });
+    Lampa.SettingsApi.addParam({
+      component: 'es_settings',
+      param: {
+        name: QUALITY_KEY,
+        type: 'select',
+        values: {
+          min: 'От 1080p (Full HD+)',
+          fhd: 'Только 1080p',
+          uhd: '4K (2160p)',
+          all: 'Любое'
+        },
+        'default': 'min'
+      },
+      field: { name: 'Качество раздач', description: 'Используется при автоподборе и сортировке' }
+    });
+    var voices = { any: 'Любая' };
+    VOICES.forEach(function (v) { voices[v[0]] = v[0]; });
+    Lampa.SettingsApi.addParam({
+      component: 'es_settings',
+      param: { name: VOICE_KEY, type: 'select', values: voices, 'default': 'any' },
+      field: { name: 'Предпочтительная озвучка', description: 'Такие раздачи пробуются первыми' },
+      onChange: function () { Lampa.Storage.set(CUSTOM_KEY, ''); }
+    });
+    Lampa.SettingsApi.addParam({
+      component: 'es_settings',
+      param: { name: 'es_voice_input', type: 'button' },
+      field: { name: 'Своя студия озвучки', description: 'Заменяет выбор выше. Пустое значение отключает' },
+      onChange: function () {
+        var previous = Lampa.Controller.enabled().name;
+        Lampa.Input.edit({
+          title: 'Название студии',
+          value: Lampa.Storage.get(CUSTOM_KEY, '') || '',
+          free: true,
+          nosave: true
+        }, function (value) {
+          Lampa.Storage.set(CUSTOM_KEY, String(value || '').trim());
+          Lampa.Controller.toggle(previous);
+          noty(value ? 'Сначала будет искаться: ' + value : 'Своя студия отключена');
+        });
+      }
+    });
+    Lampa.SettingsApi.addParam({
+      component: 'es_settings',
+      param: { name: 'es_reset', type: 'button' },
+      field: { name: 'Забыть все привязанные раздачи' },
+      onChange: function () {
+        Lampa.Storage.set(BIND_KEY, {});
+        noty('Привязки удалены');
+      }
+    });
+  }
+
+  function chooseSeason(movie) {
+    var previous = Lampa.Controller.enabled().name;
+    var seasons = (movie.seasons || []).filter(function (s) { return s.season_number > 0 && s.episode_count; })
+      .map(function (s) { return { title: 'Сезон ' + s.season_number, season: s.season_number }; });
+    if (!seasons.length) {
+      for (var i = 1; i <= (movie.number_of_seasons || 1); i++) seasons.push({ title: 'Сезон ' + i, season: i });
+    }
+    Lampa.Select.show({
+      title: 'Выберите сезон',
+      items: seasons,
+      onBack: function () { Lampa.Controller.toggle(previous); },
+      onSelect: function (a) {
+        Lampa.Controller.toggle(previous);
+        Lampa.Activity.push({
+          component: 'es_episodes',
+          title: showName(movie) + ' • сезон ' + a.season,
+          movie: movie,
+          season: a.season,
+          page: 1
+        });
+      }
+    });
+  }
+
+  function addButton(e) {
+    var movie = e.data && e.data.movie;
+    if (!movie || !(movie.number_of_seasons || movie.first_air_date)) return;
+    if (movie.source && movie.source !== 'tmdb' && movie.source !== 'cub') return;
+    var root = e.object.activity.render();
+    if (root.find('.es-open').length) return;
+    var button = $('<div class="full-start__button selector es-open"><svg viewBox="0 0 24 24" fill="currentColor">' +
+      '<path d="M4 5h16v2H4zm0 6h16v2H4zm0 6h10v2H4z"/></svg><span>Серии</span></div>');
+    button.on('hover:enter', function () { chooseSeason(movie); });
+    var place = root.find('.view--torrent');
+    if (place.length) place.before(button);
+    else root.find('.full-start-new__buttons, .full-start__buttons').first().append(button);
+  }
+
+  function addStyles() {
+    $('body').append('<style>' +
+      '.es{padding:0 1.5em}.es__body{padding-bottom:3em}' +
+      '.es-head{display:flex;flex-wrap:wrap;align-items:center;margin-bottom:1em}' +
+      '.es-head__title{font-size:2em;margin-right:.6em}.es-head__sub{font-size:1.3em;opacity:.7;margin-right:1em}' +
+      '.es-head__hint{width:100%;opacity:.6;margin-top:.7em}' +
+      '.es-tabs{display:flex;flex-wrap:wrap;margin-bottom:1em}' +
+      '.es-btn{padding:.5em 1em;margin:0 .6em .5em 0;border-radius:2em;background:rgba(255,255,255,.1)}' +
+      '.es-btn--active{background:rgba(255,255,255,.35)}' +
+      '.es-btn.focus,.es-btn.hover{background:#fff;color:#000}' +
+      '.es-card,.es-row{border:.18em solid transparent;border-radius:.8em;background:rgba(255,255,255,.05);margin-bottom:.7em;padding:.6em}' +
+      '.es-card{display:flex;align-items:flex-start}' +
+      '.es-card.focus,.es-card.hover,.es-row.focus,.es-row.hover{border-color:#fff;background:rgba(255,255,255,.14)}' +
+      '.es-card--seen .es-card__info{opacity:.5}' +
+      '.es-card__preview{position:relative;width:32%;flex-shrink:0;height:0;padding-bottom:18%;overflow:hidden;border-radius:.6em;background:#222}' +
+      '.es-card__preview img{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:cover;object-position:center;border-radius:.6em}' +
+      '.es-card__progress{position:absolute;left:0;bottom:0;height:.3em;background:#fff;z-index:1}' +
+      '.es-card__info{flex:1;min-width:0;padding-left:1em}' +
+      '.es-card__meta{opacity:.65}.es-card__name{font-size:1.3em;margin:.25em 0}' +
+      '.es-card__text{line-height:1.4;max-height:4.2em;overflow:hidden;opacity:.8}' +
+      '.es-row__title{margin-bottom:.4em;line-height:1.35;word-break:break-word}' +
+      '.es-empty{padding:2em 0;opacity:.7}' +
+      '@media (max-width:600px){.es{padding:0 .7em}.es-card__preview{width:40%;padding-bottom:22.5%}.es-card__text{display:none}}' +
+      '</style>');
+  }
+
+  // Сортировка результатов и в штатном окне торрентов Lampa
+  function patchParser() {
+    var original = Lampa.Parser.get;
+    Lampa.Parser.get = function (params, success, error) {
+      return original.call(Lampa.Parser, params, function (data) {
+        if (data && data.Results) data.Results = sortResults(data.Results);
+        if (success) success(data);
+      }, error);
+    };
+  }
+
+  function init() {
+    noty('Серии + Торрент: версия 2');
+    addStyles();
+    addSettings();
+    patchParser();
+    Lampa.Component.add('es_episodes', EpisodesComponent);
+    Lampa.Component.add('es_releases', ReleasesComponent);
+    Lampa.Listener.follow('full', function (e) {
+      if (e.type === 'complite') addButton(e);
+    });
+  }
+
+  if (window.appready) init();
+  else Lampa.Listener.follow('app', function (e) {
+    if (e.type === 'ready') init();
+  });
+})();
